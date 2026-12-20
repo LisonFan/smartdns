@@ -21,12 +21,19 @@
 
 #include "dns_conf.h"
 #include "smartdns/dns_conf.h"
+#include <pthread.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif /*__cplusplus */
 
+extern pthread_rwlock_t dns_hosts_lock;
+
 int _config_hosts_file(void *data, int argc, char *argv[]);
+
+/* 0: reloaded; -1: unchanged, not settled, or unable to open the files. */
+int _conf_hosts_file_update(time_t now);
 
 int _conf_host_add(const char *hostname, const char *ip, dns_hosts_type host_type, int is_dynamic);
 

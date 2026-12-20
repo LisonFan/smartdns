@@ -34,7 +34,6 @@ void _fast_ping_install_filter_v6(int sock)
 	ICMP6_FILTER_SETPASS(ICMP6_ECHO_REPLY, &icmp6_filter);
 	setsockopt(sock, IPPROTO_ICMPV6, ICMP6_FILTER, &icmp6_filter, sizeof(struct icmp6_filter));
 
-	static int once;
 	static struct sock_filter insns[] = {
 		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 4),                       /* Load icmp echo ident */
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xAAAA, 0, 1),           /* Ours? */
@@ -46,12 +45,7 @@ void _fast_ping_install_filter_v6(int sock)
 	};
 	static struct sock_fprog filter = {sizeof insns / sizeof(insns[0]), insns};
 
-	if (once) {
-		return;
-	}
-	once = 1;
-
-	/* Patch bpflet for current identifier. */
+	/* Patch bpflet for current identifier, on every new socket. */
 	insns[1] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, htons(ping.ident), 0, 1);
 
 	if (setsockopt(sock, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof(filter))) {
@@ -82,8 +76,8 @@ int _fast_ping_sendping_v6(struct ping_host_struct *ping_host)
 	icmp6->icmp6_id = ping.ident;
 	icmp6->icmp6_seq = htons(ping_host->seq);
 
-	gettimeofday(&packet->msg.tv, NULL);
-	gettimeofday(&ping_host->last, NULL);
+	_fast_ping_gettime(&ping_host->last);
+	packet->msg.tv = ping_host->last;
 	packet->msg.sid = ping_host->sid;
 	packet->msg.seq = ping_host->seq;
 	icmp6->icmp6_cksum = _fast_ping_checksum((void *)packet, sizeof(struct fast_ping_packet));

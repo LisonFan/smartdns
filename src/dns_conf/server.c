@@ -45,7 +45,6 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	int no_tls_host_verify = 0;
 	const char *group_name = NULL;
 
-	int ttl = 0;
 	/* clang-format off */
 	static struct option long_options[] = {
 		{"drop-packet-latency", required_argument, NULL, 'D'},
@@ -99,13 +98,19 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	server->tcp_keepalive = tcp_keepalive;
 	server->subnet_all_query_types = 0;
 
-	if (parse_uri(ip, scheme, server->server, &port, server->path) != 0) {
+	if (parse_uri(ip, scheme, server->server, &port, server->path, sizeof(server->path)) != 0) {
 		return -1;
 	}
 
 	if (scheme[0] != '\0') {
 		if (strcasecmp(scheme, "https") == 0) {
-			type = DNS_SERVER_HTTPS;
+			/* https:// is also the URL of a DoH3 endpoint, keep HTTP/3 for server-http3 / server-h3 */
+			if (type != DNS_SERVER_HTTP3) {
+				type = DNS_SERVER_HTTPS;
+			} else if (dns_is_quic_supported() == 0) {
+				tlog(TLOG_WARN, "HTTP3 is not supported in this version, use HTTPS for %s.", ip);
+				type = DNS_SERVER_HTTPS;
+			}
 			default_port = DEFAULT_DNS_HTTPS_PORT;
 		} else if (strcasecmp(scheme, "http3") == 0) {
 			type = DNS_SERVER_HTTP3;
@@ -318,7 +323,6 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	server->port = port;
 	server->result_flag = result_flag;
 	server->server_flag = server_flag;
-	server->ttl = ttl;
 	server->drop_packet_latency_ms = drop_packet_latency_ms;
 
 	if (server->type == DNS_SERVER_HTTPS || server->type == DNS_SERVER_HTTP3) {
@@ -339,7 +343,7 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	}
 
 	dns_conf.server_num++;
-	tlog(TLOG_DEBUG, "add server %s, flag: %X, ttl: %d", ip, result_flag, ttl);
+	tlog(TLOG_DEBUG, "add server %s, flag: %X", ip, result_flag);
 
 	if (is_bootstrap_dns) {
 		server->server_flag |= SERVER_FLAG_EXCLUDE_DEFAULT;

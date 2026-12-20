@@ -32,7 +32,6 @@
 
 static void _fast_ping_install_filter_v4(int sock)
 {
-	static int once;
 	static struct sock_filter insns[] = {
 		BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),                    /* Skip IP header. F..g BSD... Look into ping6. */
 		BPF_STMT(BPF_LD | BPF_H | BPF_IND, 4),                     /* Load icmp echo ident */
@@ -46,12 +45,7 @@ static void _fast_ping_install_filter_v4(int sock)
 
 	static struct sock_fprog filter = {sizeof insns / sizeof(insns[0]), insns};
 
-	if (once) {
-		return;
-	}
-	once = 1;
-
-	/* Patch bpflet for current identifier. */
+	/* Patch bpflet for current identifier, on every new socket. */
 	insns[2] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, htons(ping.ident), 0, 1);
 
 	if (setsockopt(sock, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof(filter))) {
@@ -82,8 +76,8 @@ int _fast_ping_sendping_v4(struct ping_host_struct *ping_host)
 	icmp->icmp_id = ping.ident;
 	icmp->icmp_seq = htons(ping_host->seq);
 
-	gettimeofday(&packet->msg.tv, NULL);
-	gettimeofday(&ping_host->last, NULL);
+	_fast_ping_gettime(&ping_host->last);
+	packet->msg.tv = ping_host->last;
 	packet->msg.sid = ping_host->sid;
 	packet->msg.seq = ping_host->seq;
 	icmp->icmp_cksum = _fast_ping_checksum((void *)packet, sizeof(struct fast_ping_packet));
@@ -380,7 +374,6 @@ int _fast_ping_process_icmp(struct ping_host_struct *ping_host, struct timeval *
 		goto errout;
 	}
 
-	tvsend = &packet->msg.tv;
 	sid = packet->msg.sid;
 	seq = packet->msg.seq;
 	addrkey = _fast_ping_hash_key(sid, (struct sockaddr *)&from);
@@ -408,6 +401,7 @@ int _fast_ping_process_icmp(struct ping_host_struct *ping_host, struct timeval *
 	}
 
 	recv_ping_host->ttl = packet->ttl;
+	tvsend = &recv_ping_host->last;
 	tv_sub(&tvresult, tvsend);
 	if (recv_ping_host->ping_callback) {
 		_fast_ping_send_notify_event(recv_ping_host, PING_RESULT_RESPONSE, recv_ping_host->seq, recv_ping_host->ttl,

@@ -264,7 +264,7 @@ static int _dns_client_process_https_streams(struct dns_server_info *server_info
 	}
 
 	pthread_mutex_lock(&server_info->lock);
-	list_for_each_entry_safe(stream, tmp, &server_info->conn_stream_list, server_list)
+	list_for_each_entry_safe(stream, tmp, &server_info->http2_pending_stream_list, server_list)
 	{
 		if (stream->send_buff.len == 0) {
 			continue;
@@ -372,6 +372,16 @@ int _dns_client_process_tcp(struct dns_server_info *server_info, struct epoll_ev
 	/* when connected */
 	if (event->events & EPOLLOUT) {
 		if (server_info->status == DNS_SERVER_STATUS_CONNECTING) {
+
+			int err = 0;
+			socklen_t err_len = sizeof(err);
+			if (getsockopt(server_info->fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0 || err != 0) {
+				if (err != 0) {
+					errno = err;
+				}
+				goto errout;
+			}
+
 			server_info->status = DNS_SERVER_STATUS_CONNECTED;
 			tlog(TLOG_DEBUG, "tcp server %s connected", server_info->ip);
 		}

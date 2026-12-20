@@ -103,6 +103,7 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 		return 0;
 	}
 
+	pthread_mutex_lock(&request->ip_map_lock);
 	domain = request->domain;
 	/* add CNAME record */
 	if (request->has_cname) {
@@ -111,16 +112,18 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 
 	/* add fasted ip address at first place of dns RR */
 	if (request->has_ip) {
-		added_ip_addr = _dns_ip_address_get(request, request->ip_addr, request->qtype);
+		added_ip_addr = _dns_ip_address_get_locked(request, request->ip_addr, request->qtype);
 		_dns_rrs_result_log(context, added_ip_addr);
 	}
 
 	if (request->passthrough == 2) {
 		ignore_speed = 1;
 	}
+	if (request->ip_rule_cname_original_count > 0) {
+		ignore_speed = 1;
+	}
 
 	while (true) {
-		pthread_mutex_lock(&request->ip_map_lock);
 		hash_for_each_safe(request->ip_map, bucket, tmp, addr_map, node)
 		{
 			if (context->ip_num >= request->conf->dns_max_reply_ip_num) {
@@ -143,7 +146,7 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 				continue;
 			}
 
-			if (addr_map->hitnum < maxhit && ignore_speed == 1) {
+			if (addr_map->hitnum < maxhit && ignore_speed == 1 && request->ip_rule_cname_original_count == 0) {
 				continue;
 			}
 
@@ -163,7 +166,6 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 			}
 			_dns_rrs_result_log(context, addr_map);
 		}
-		pthread_mutex_unlock(&request->ip_map_lock);
 
 		if (context->ip_num <= 0 && ignore_speed == 0) {
 			ignore_speed = 1;
@@ -172,6 +174,7 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 		}
 	}
 
+	pthread_mutex_unlock(&request->ip_map_lock);
 	return ret;
 }
 
@@ -184,6 +187,22 @@ static int _dns_server_add_srv(struct dns_server_post_context *context)
 	list_for_each_entry(srv, &request->srv_list, list) {
 		ret = dns_add_SRV(context->packet, DNS_RRS_AN, request->domain, request->ip_ttl, srv->priority, srv->weight,
 						  srv->port, srv->host);
+		if (ret != 0) {
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+static int _dns_server_add_txt(struct dns_server_post_context *context)
+{
+	struct dns_request *request = context->request;
+	struct dns_request_txt *txt = NULL;
+	int ret = 0;
+
+	list_for_each_entry(txt, &request->txt_list, list) {
+		ret = dns_add_TXT(context->packet, DNS_RRS_AN, request->domain, request->ip_ttl, txt->text);
 		if (ret != 0) {
 			return -1;
 		}
@@ -386,8 +405,16 @@ static int _dns_add_rrs(struct dns_server_post_context *context)
 		ret |= dns_add_OPT_ECS(context->packet, &request->ecs);
 	}
 
+	if (request->has_tcp_keepalive) {
+		ret |= dns_add_OPT_TCP_KEEPALIVE(context->packet, request->tcp_keepalive_timeout);
+	}
+
 	if (!list_empty(&request->srv_list)) {
 		ret |= _dns_server_add_srv(context);
+	}
+
+	if (!list_empty(&request->txt_list)) {
+		ret |= _dns_server_add_txt(context);
 	}
 
 	if (request->rcode != DNS_RC_NOERROR) {
@@ -439,13 +466,55 @@ static int _dns_setup_dns_packet(struct dns_server_post_context *context)
 	return 0;
 }
 
+static int _dns_setup_truncated_dns_packet(struct dns_server_post_context *context)
+{
+	struct dns_head head;
+	struct dns_request *request = context->request;
+	int ret = 0;
+
+	memset(&head, 0, sizeof(head));
+	head.id = request->id;
+	head.qr = DNS_QR_ANSWER;
+	head.opcode = DNS_OP_QUERY;
+	head.rd = 1;
+	head.ra = 1;
+	head.tc = 1;
+	head.rcode = request->rcode;
+
+	ret = dns_packet_init(context->packet, context->packet_maxlen, &head);
+	if (ret != 0) {
+		return -1;
+	}
+
+	if (request->domain[0] == '\0') {
+		return 0;
+	}
+
+	return dns_add_domain(context->packet, request->domain, context->qtype, request->qclass);
+}
+
 static int _dns_setup_dns_raw_packet(struct dns_server_post_context *context)
 {
 	/* encode to binary data */
 	int encode_len = dns_encode(context->inpacket, context->inpacket_maxlen, context->packet);
 	if (encode_len <= 0) {
-		tlog(TLOG_DEBUG, "encode raw packet failed for %s", context->request->domain);
-		return -1;
+		unsigned char check_packet[DNS_PACKSIZE];
+
+		encode_len = dns_encode(check_packet, sizeof(check_packet), context->packet);
+		if (encode_len <= 0) {
+			tlog(TLOG_DEBUG, "encode raw packet failed for %s", context->request->domain);
+			return -1;
+		}
+
+		tlog(TLOG_DEBUG, "encode raw packet failed for %s, truncate response.", context->request->domain);
+		if (_dns_setup_truncated_dns_packet(context) != 0) {
+			return -1;
+		}
+
+		encode_len = dns_encode(context->inpacket, context->inpacket_maxlen, context->packet);
+		if (encode_len <= 0) {
+			return -1;
+		}
 	}
 
 	context->inpacket_len = encode_len;
@@ -607,6 +676,11 @@ static int _dns_server_setup_ipset_nftset_packet(struct dns_server_post_context 
 		timeout_value = _dns_server_get_conf_ttl(request, 0) * 3;
 	}
 
+	/* expired cache answers are still replied: keep the address in the set while they may be served */
+	if (request->conf->dns_serve_expired && request->conf->dns_serve_expired_ttl > 0) {
+		timeout_value += request->conf->dns_serve_expired_ttl;
+	}
+
 	if (conf->ipset_nftset.ipset_timeout_enable) {
 		ipset_timeout_value = timeout_value;
 	}
@@ -726,7 +800,7 @@ static int _dns_result_child_post(struct dns_server_post_context *context)
 	if (context->no_release_parent == 0) {
 		tlog(TLOG_DEBUG, "query %s with child %s done", parent_request->domain, request->domain);
 		request->parent_request = NULL;
-		parent_request->request_wait--;
+		_dns_server_request_wait_dec(parent_request, NULL);
 		_dns_server_request_release(parent_request);
 	}
 
@@ -986,7 +1060,11 @@ int _dns_cache_reply_packet(struct dns_server_post_context *context)
 {
 	struct dns_request *request = context->request;
 	int speed = -1;
-	if (context->do_cache == 0 || request->no_cache == 1) {
+	if (context->do_cache == 0 || request->no_cache == 1 || request->has_ecs) {
+		return 0;
+	}
+
+	if (atomic_read(&server.run) == 0) {
 		return 0;
 	}
 
@@ -1028,8 +1106,6 @@ int _dns_cache_reply_packet(struct dns_server_post_context *context)
 	if (_dns_server_request_update_cache(request, speed, context->qtype, cache_packet, context->cache_ttl) != 0) {
 		tlog(TLOG_WARN, "update packet cache failed.");
 	}
-
-	_dns_cache_cname_packet(context);
 
 	return 0;
 }

@@ -44,6 +44,7 @@
 #include "server_tls.h"
 #include "server_udp.h"
 #include "server_http2.h"
+#include "server_http.h"
 #include "soa.h"
 #include "speed_check.h"
 
@@ -99,6 +100,8 @@ int _dns_reply_inpacket(struct dns_request *request, unsigned char *inpacket, in
 		ret = _dns_server_reply_tcp(request, (struct dns_server_conn_tcp_client *)conn, inpacket, inpacket_len);
 	} else if (conn->type == DNS_CONN_TYPE_HTTPS_CLIENT) {
 		ret = _dns_server_reply_https(request, (struct dns_server_conn_tcp_client *)conn, inpacket, inpacket_len);
+	} else if (conn->type == DNS_CONN_TYPE_HTTP_CLIENT) {
+		ret = _dns_server_reply_http(request, (struct dns_server_conn_tcp_client *)conn, inpacket, inpacket_len);
 	} else if (conn->type == DNS_CONN_TYPE_HTTP2_STREAM) {
 		ret = _dns_server_reply_http2(request, (struct dns_server_conn_http2_stream *)conn, inpacket, inpacket_len);
 	} else {
@@ -117,8 +120,8 @@ static int _dns_server_resolve_callback_reply_passthrough(struct dns_request *re
 	int ret = 0;
 
 	ret = _dns_server_passthrough_rule_check(request, domain, packet, result_flag, &ttl);
-	if (ret == 0) {
-		return 0;
+	if (ret != -1) {
+		return ret;
 	}
 
 	ttl = _dns_server_get_conf_ttl(request, ttl);
@@ -150,8 +153,14 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 			 dns_client_get_server_type(server_info), domain, request->qtype, packet->head.rcode, request->id);
 
 		if (request->passthrough == 1 && atomic_read(&request->notified) == 0) {
-			return _dns_server_resolve_callback_reply_passthrough(request, domain, packet, inpacket, inpacket_len,
-																  result_flag);
+			ret = _dns_server_resolve_callback_reply_passthrough(request, domain, packet, inpacket, inpacket_len,
+																 result_flag);
+			if (ret != 1) {
+				return ret;
+			}
+
+			/* Rules rewrite this answer, so it cannot be passed through: process it as without the DO bit. */
+			request->passthrough = 2;
 		}
 
 		if (request->prefetch == 0 && request->response_mode == DNS_RESPONSE_MODE_FASTEST_RESPONSE &&
@@ -159,7 +168,7 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 			struct dns_server_post_context context;
 			int ttl = 0;
 			ret = _dns_server_passthrough_rule_check(request, domain, packet, result_flag, &ttl);
-			if (ret != 0) {
+			if (ret == -1) {
 				_dns_server_post_context_init_from(&context, request, packet, inpacket, inpacket_len);
 				context.do_cache = 1;
 				context.do_audit = 1;
@@ -177,6 +186,19 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 				request->has_ptr = 0;
 				request->ping_time = -1;
 				request->ip_ttl = 0;
+				/* Clear ip_map so subsequent _dns_server_process_answer() can initiate speed-checks */
+				struct dns_ip_address *addr_map = NULL;
+				struct hlist_node *tmp = NULL;
+				unsigned long bucket = 0;
+
+				pthread_mutex_lock(&request->ip_map_lock);
+				hash_for_each_safe(request->ip_map, bucket, tmp, addr_map, node)
+				{
+					hash_del(&addr_map->node);
+					free(addr_map);
+				}
+				atomic_set(&request->ip_map_num, 0);
+				pthread_mutex_unlock(&request->ip_map_lock);
 			}
 		}
 
@@ -193,6 +215,7 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 		tlog(TLOG_ERROR, "request failed, %s", domain);
 		return -1;
 	} else {
+		_dns_server_process_ip_rule_cname(request);
 		_dns_server_query_end(request);
 	}
 
@@ -358,11 +381,11 @@ int _dns_server_do_query(struct dns_request *request, int skip_notify_event)
 	}
 
 	// Get reference for DNS query
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	_dns_server_request_get(request);
 	if (dns_client_query(request_domain, request->qtype, dns_server_resolve_callback, request, server_group_name,
 						 &options) != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		_dns_server_request_release(request);
 		tlog(TLOG_DEBUG, "send dns request failed.");
 		goto errout;
@@ -561,10 +584,10 @@ static int _dns_server_process(struct dns_server_conn_head *conn, struct epoll_e
 	if (conn->type == DNS_CONN_TYPE_UDP_SERVER) {
 		struct dns_server_conn_udp *udpconn = (struct dns_server_conn_udp *)conn;
 		ret = _dns_server_process_udp(udpconn, event, now);
-	} else if (conn->type == DNS_CONN_TYPE_TCP_SERVER) {
+	} else if (conn->type == DNS_CONN_TYPE_TCP_SERVER || conn->type == DNS_CONN_TYPE_HTTP_SERVER) {
 		struct dns_server_conn_tcp_server *tcpserver = (struct dns_server_conn_tcp_server *)conn;
 		ret = _dns_server_tcp_accept(tcpserver, event, now);
-	} else if (conn->type == DNS_CONN_TYPE_TCP_CLIENT) {
+	} else if (conn->type == DNS_CONN_TYPE_TCP_CLIENT || conn->type == DNS_CONN_TYPE_HTTP_CLIENT) {
 		struct dns_server_conn_tcp_client *tcpclient = (struct dns_server_conn_tcp_client *)conn;
 		ret = _dns_server_process_tcp(tcpclient, event, now);
 		if (ret != 0) {
@@ -575,6 +598,7 @@ static int _dns_server_process(struct dns_server_conn_head *conn, struct epoll_e
 	} else if (conn->type == DNS_CONN_TYPE_TLS_SERVER || conn->type == DNS_CONN_TYPE_HTTPS_SERVER) {
 		struct dns_server_conn_tls_server *tls_server = (struct dns_server_conn_tls_server *)conn;
 		ret = _dns_server_tls_accept(tls_server, event, now);
+
 	} else if (conn->type == DNS_CONN_TYPE_TLS_CLIENT || conn->type == DNS_CONN_TYPE_HTTPS_CLIENT) {
 		struct dns_server_conn_tls_client *tls_client = (struct dns_server_conn_tls_client *)conn;
 		ret = _dns_server_process_tls(tls_client, event, now);
@@ -626,6 +650,11 @@ static int _dns_server_socket(void)
 				goto errout;
 			}
 			break;
+		case DNS_BIND_TYPE_HTTP:
+			if (_dns_server_socket_http(bind_ip) != 0) {
+				goto errout;
+			}
+			break;
 		default:
 			break;
 		}
@@ -638,19 +667,23 @@ errout:
 }
 
 #ifdef TEST
+/* Recorded per dns_server_init: a server forked after an in-process run must not inherit it. */
+static pid_t test_parent_pid;
+
+static void _dns_server_record_parent(void)
+{
+	test_parent_pid = getppid();
+}
+
 static void _dns_server_check_need_exit(void)
 {
-	static int parent_pid = 0;
-	if (parent_pid == 0) {
-		parent_pid = getppid();
-	}
-
-	if (parent_pid != getppid()) {
+	if (test_parent_pid != getppid()) {
 		tlog(TLOG_WARN, "parent process exit, exit too.");
 		dns_server_stop();
 	}
 }
 #else
+#define _dns_server_record_parent()
 #define _dns_server_check_need_exit()
 #endif
 
@@ -660,6 +693,7 @@ static void _dns_server_period_run_second(void)
 	sec++;
 
 	_dns_server_tcp_idle_check();
+	_dns_server_expire_pending(get_tick_count());
 	_dns_server_check_need_exit();
 
 	if (sec % IPV6_READY_CHECK_TIME == 0 && is_ipv6_ready == 0) {
@@ -787,6 +821,12 @@ int dns_server_run(void)
 				continue;
 			}
 
+			/* neighbor table event */
+			if (unlikely(event->data.fd == server.neigh_netlink_fd)) {
+				_dns_server_process_neighbor_cache_event();
+				continue;
+			}
+
 			struct dns_server_conn_head *conn_head = event->data.ptr;
 			if (conn_head == NULL) {
 				tlog(TLOG_ERROR, "invalid fd\n");
@@ -856,7 +896,7 @@ int dns_server_init(void)
 	int epollfd = -1;
 	int ret = -1;
 
-	_dns_server_check_need_exit();
+	_dns_server_record_parent();
 
 	if (is_server_init == 1) {
 		return -1;
@@ -872,6 +912,8 @@ int dns_server_init(void)
 	}
 
 	memset(&server, 0, sizeof(server));
+	server.local_addr_cache.fd_netlink = -1;
+	server.neigh_netlink_fd = -1;
 
 	pthread_mutexattr_init(&attr);
 	pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
@@ -879,6 +921,7 @@ int dns_server_init(void)
 	INIT_LIST_HEAD(&server.conn_list);
 	time(&server.cache_save_time);
 	atomic_set(&server.request_num, 0);
+	atomic_set(&server.tls_handshaking_num, 0);
 	pthread_mutex_init(&server.request_list_lock, NULL);
 	pthread_mutex_init(&server.conn_list_lock, &attr);
 	INIT_LIST_HEAD(&server.request_list);
@@ -904,6 +947,7 @@ int dns_server_init(void)
 		goto errout;
 	}
 
+	_dns_server_ipv6_check_conf_init();
 	dns_server_check_ipv6_ready();
 	tlog(TLOG_INFO, "%s",
 		 (is_ipv6_ready) ? "IPV6 is ready, enable IPV6 features"
@@ -961,15 +1005,14 @@ void dns_server_exit(void)
 		server.event_fd = -1;
 	}
 
-	if (server.cache_save_pid > 0) {
-		kill(server.cache_save_pid, SIGKILL);
-		server.cache_save_pid = 0;
-	}
+	_dns_server_cache_wait_checkpoint();
 
 	_dns_server_close_socket();
 	_dns_server_local_addr_cache_destroy();
 	_dns_server_neighbor_cache_remove_all();
-	_dns_server_cache_save(0);
+	if (server.cache_save_pid == 0) {
+		_dns_server_cache_save(0);
+	}
 	_dns_server_request_remove_all();
 	pthread_mutex_destroy(&server.request_list_lock);
 	dns_cache_destroy();

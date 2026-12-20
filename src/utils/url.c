@@ -22,9 +22,9 @@
 #include <linux/limits.h>
 #include <stdlib.h>
 
-int parse_uri(const char *value, char *scheme, char *host, int *port, char *path)
+int parse_uri(const char *value, char *scheme, char *host, int *port, char *path, size_t path_size)
 {
-	return parse_uri_ext(value, scheme, NULL, NULL, host, port, path);
+	return parse_uri_ext(value, scheme, NULL, NULL, host, port, path, path_size);
 }
 
 int urldecode(char *dst, int dst_maxlen, const char *src)
@@ -71,9 +71,10 @@ int urldecode(char *dst, int dst_maxlen, const char *src)
 	return len;
 }
 
-int parse_uri_ext(const char *value, char *scheme, char *user, char *password, char *host, int *port, char *path)
+int parse_uri_ext(const char *value, char *scheme, char *user, char *password, char *host, int *port, char *path,
+				  size_t path_size)
 {
-	char *scheme_end = NULL;
+	const char *scheme_end = NULL;
 	int field_len = 0;
 	const char *process_ptr = value;
 	char user_pass_host_part[PATH_MAX];
@@ -139,7 +140,7 @@ int parse_uri_ext(const char *value, char *scheme, char *user, char *password, c
 	process_ptr += field_len;
 
 	if (path) {
-		strcpy(path, process_ptr);
+		safe_strncpy(path, process_ptr, path_size);
 	}
 	return 0;
 }
@@ -147,13 +148,13 @@ int parse_uri_ext(const char *value, char *scheme, char *user, char *password, c
 int parse_ip(const char *value, char *ip, int *port)
 {
 	int offset = 0;
-	char *colon = NULL;
+	const char *colon = NULL;
 
 	colon = strstr(value, ":");
 
 	if (strstr(value, "[")) {
 		/* ipv6 with port */
-		char *bracket_end = strstr(value, "]");
+		const char *bracket_end = strstr(value, "]");
 		if (bracket_end == NULL) {
 			return -1;
 		}

@@ -103,9 +103,10 @@ int check_is_ipv6(const char *ip);
 
 int parser_mac_address(const char *in_mac, uint8_t mac[6]);
 
-int parse_uri(const char *value, char *scheme, char *host, int *port, char *path);
+int parse_uri(const char *value, char *scheme, char *host, int *port, char *path, size_t path_size);
 
-int parse_uri_ext(const char *value, char *scheme, char *user, char *password, char *host, int *port, char *path);
+int parse_uri_ext(const char *value, char *scheme, char *user, char *password, char *host, int *port, char *path,
+				  size_t path_size);
 
 int urldecode(char *dst, int dst_maxlen, const char *src);
 
@@ -122,6 +123,12 @@ int ipset_del(const char *ipset_name, const unsigned char addr[], int addr_len);
 int netlink_get_neighbors(int family, const uint8_t *target_ip, int target_ip_len,
 						  int (*callback)(const uint8_t *net_addr, int net_addr_len, const uint8_t mac[6], void *arg),
 						  void *arg);
+
+/* parse an RTM_NEWNEIGH netlink message, returns 0 when it carries a usable
+ * unicast ip -> mac mapping with a verified, non-zero 6-byte lladdr */
+struct nlmsghdr;
+int netlink_parse_neighbor(const struct nlmsghdr *nlh, const uint8_t **out_net_addr, int *out_net_addr_len,
+						   const uint8_t **out_mac);
 
 void SSL_CRYPTO_thread_setup(void);
 

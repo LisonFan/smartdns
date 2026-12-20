@@ -26,6 +26,8 @@
 extern "C" {
 #endif /*__cplusplus */
 
+void _dns_server_cache_wait_checkpoint(void);
+
 int _dns_server_cache_save(int check_lock);
 
 void _dns_server_save_cache_to_file(void);
@@ -33,8 +35,6 @@ void _dns_server_save_cache_to_file(void);
 int _dns_server_cache_init(void);
 
 int _dns_server_process_cache(struct dns_request *request);
-
-int _dns_cache_cname_packet(struct dns_server_post_context *context);
 
 int _dns_server_request_update_cache(struct dns_request *request, int speed, dns_type_t qtype,
 									 struct dns_cache_data *cache_data, int cache_ttl);

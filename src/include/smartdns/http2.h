@@ -32,7 +32,19 @@ struct http2_stream;
 
 /* HTTP/2 Settings structure */
 struct http2_settings {
-	int max_concurrent_streams; /* -1 = use default (8192), 0 = unlimited */
+	/* Local limit advertised for streams initiated by the peer.
+	 * -1 = use default (8192), 0 = unlimited. */
+	int max_concurrent_streams;
+	/* Max pending send body bytes per stream (0 = use default 64KB, -1 = unlimited). */
+	int max_pending_send_bytes;
+	/* Max total pending send body bytes per connection (0 = use default 512KB, -1 = unlimited). */
+	int max_conn_pending_send_bytes;
+	/* Max seconds a stream with pending send data may stall without send progress (0 = use default 30s, -1 = no timeout). */
+	int pending_send_timeout_sec;
+	/* Max total received body bytes buffered per connection (0 = use default 4MB, -1 = unlimited). */
+	int max_conn_recv_body_bytes;
+	/* Maximum received and decompressed body size in bytes. 0 uses the default. */
+	int recv_body_limit;
 };
 
 /* Error codes */
@@ -44,6 +56,8 @@ enum {
 	HTTP2_ERR_PROTOCOL = -4,
 	HTTP2_ERR_HTTP1 = -5,
 };
+
+#define HTTP2_RST_REFUSED_STREAM 7
 
 /* Convert error code to string */
 const char *http2_error_to_string(int ret);
@@ -126,7 +140,10 @@ struct http2_stream *http2_ctx_accept_stream(struct http2_ctx *ctx);
  * @param items Array to fill with poll results
  * @param max_items Maximum number of items to return
  * @param ret_count Output: number of items returned
- * @return 0 on success, -1 on error
+ * @return 0 on success, HTTP2_ERR_* on error
+ *
+ * Streams returned in items hold a reference for the caller. Release each
+ * non-NULL stream with http2_stream_put() after processing.
  */
 int http2_ctx_poll(struct http2_ctx *ctx, struct http2_poll_item *items, int max_items, int *ret_count);
 
@@ -136,9 +153,15 @@ int http2_ctx_poll(struct http2_ctx *ctx, struct http2_poll_item *items, int max
  * @param items Array to fill with poll results
  * @param max_items Maximum number of items to return
  * @param ret_count Output: number of items returned
- * @return 0 on success, -1 on error
+ * @return 0 on success, HTTP2_ERR_* on error
+ *
+ * Streams returned in items hold a reference for the caller. Release each
+ * non-NULL stream with http2_stream_put() after processing.
  */
 int http2_ctx_poll_readable(struct http2_ctx *ctx, struct http2_poll_item *items, int max_items, int *ret_count);
+
+/* Flush queued frames without reading from the connection. */
+int http2_ctx_flush_write(struct http2_ctx *ctx);
 
 /**
  * Check if context wants to read (EAGAIN on last read)
@@ -160,6 +183,17 @@ int http2_ctx_want_write(struct http2_ctx *ctx);
  * @return 1 if connection is closed/errored, 0 if still active
  */
 int http2_ctx_is_closed(struct http2_ctx *ctx);
+
+/* The peer sent GOAWAY. Existing streams can finish, but new streams cannot open. */
+int http2_ctx_is_draining(struct http2_ctx *ctx);
+
+/**
+ * Stop all I/O on the context: bio_read/bio_write are never called again,
+ * pending frames are dropped and streams see the connection as closed.
+ * Waits for an in-progress poll/send on the context to finish.
+ * @param ctx HTTP/2 context
+ */
+void http2_ctx_disconnect(struct http2_ctx *ctx);
 
 /* Stream Management APIs */
 
@@ -201,6 +235,9 @@ void http2_stream_put(struct http2_stream *stream);
  * @return Stream ID or -1 on error
  */
 int http2_stream_get_id(struct http2_stream *stream);
+
+/* Get the peer's reset code, or 0 if no reset was received. */
+uint32_t http2_stream_get_reset_code(struct http2_stream *stream);
 
 /* Header name-value pair for building header lists */
 struct http2_header_pair {
@@ -313,6 +350,13 @@ int http2_stream_body_available(struct http2_stream *stream);
  * @return 1 if stream ended, 0 otherwise
  */
 int http2_stream_is_end(struct http2_stream *stream);
+
+/**
+ * Check if peer has ended its side of the stream
+ * @param stream Stream
+ * @return 1 if peer sent END_STREAM or stream/connection is closed, 0 otherwise
+ */
+int http2_stream_is_remote_end(struct http2_stream *stream);
 
 /* Stream Metadata APIs */
 

@@ -20,8 +20,11 @@
 
 #include "smartdns/lib/nftset.h"
 #include "smartdns/dns_conf.h"
+#include "smartdns/lib/atomic.h"
+#include "smartdns/lib/hash.h"
 #include "smartdns/tlog.h"
 
+#include <endian.h>
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nfnetlink.h>
@@ -29,6 +32,7 @@
 #include <linux/rtnetlink.h>
 #include <memory.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -47,7 +51,62 @@ struct nlmsgreq {
 
 enum { PAYLOAD_MAX = 2048 };
 
-static int nftset_fd;
+/* result of the element lookup; UNKNOWN when the kernel did not answer in time */
+enum { NFTSET_IP_NOT_EXIST = 0, NFTSET_IP_EXIST, NFTSET_IP_UNKNOWN };
+
+/* remaining lifetime of an existing element: milliseconds, or one of these */
+enum { NFTSET_EXPIRATION_UNKNOWN = -1, NFTSET_EXPIRATION_NONE = -2 };
+
+enum { NFTSET_SOCKET_POOL_SIZE = 2 };
+
+struct nftset_socket_slot {
+	int fd;
+	pthread_mutex_t lock;
+};
+
+#define NFTSET_SOCKET_SLOT_INITIALIZER { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER }
+static struct nftset_socket_slot nftset_socket_pool[NFTSET_SOCKET_POOL_SIZE] = {
+	NFTSET_SOCKET_SLOT_INITIALIZER,
+	NFTSET_SOCKET_SLOT_INITIALIZER,
+};
+#undef NFTSET_SOCKET_SLOT_INITIALIZER
+
+static atomic_t nftset_socket_cursor = ATOMIC_INIT(0);
+static atomic_t nftset_sequence = ATOMIC_INIT(0);
+
+/* Lock one socket slot for the complete request/response exchange. */
+static struct nftset_socket_slot *_nftset_socket_acquire(void)
+{
+	unsigned int first = (unsigned int)atomic_inc_return(&nftset_socket_cursor) % NFTSET_SOCKET_POOL_SIZE;
+
+	for (unsigned int i = 0; i < NFTSET_SOCKET_POOL_SIZE; i++) {
+		struct nftset_socket_slot *slot = &nftset_socket_pool[(first + i) % NFTSET_SOCKET_POOL_SIZE];
+		if (pthread_mutex_trylock(&slot->lock) == 0) {
+			return slot;
+		}
+	}
+
+	struct nftset_socket_slot *slot = &nftset_socket_pool[first];
+	pthread_mutex_lock(&slot->lock);
+	return slot;
+}
+
+static uint32_t _nftset_assign_sequence(void *msg, int msg_len)
+{
+	uint32_t seq = (uint32_t)atomic_inc_return(&nftset_sequence);
+	if (seq == 0) {
+		seq = (uint32_t)atomic_inc_return(&nftset_sequence);
+	}
+
+	int remaining = msg_len;
+	struct nlmsghdr *nlh = (struct nlmsghdr *)msg;
+	while (NLMSG_OK(nlh, remaining)) {
+		nlh->nlmsg_seq = seq;
+		nlh = NLMSG_NEXT(nlh, remaining);
+	}
+
+	return seq;
+}
 
 static int _nftset_get_nffamily_from_str(const char *family)
 {
@@ -175,14 +234,14 @@ static int _nftset_end_batch(void *buf, void **nextbuf)
 	return 0;
 }
 
-static int _nftset_socket_init(void)
+static int _nftset_socket_init(struct nftset_socket_slot *slot)
 {
 	struct sockaddr_nl addr = {0};
 	addr.nl_family = AF_NETLINK;
 	addr.nl_pid = 0;
 	int fd = -1;
 
-	if (nftset_fd > 0) {
+	if (slot->fd >= 0) {
 		return 0;
 	}
 
@@ -192,57 +251,72 @@ static int _nftset_socket_init(void)
 	}
 
 	if (bind(fd, (struct sockaddr *)(&addr), sizeof(addr)) < 0) {
+		int saved_errno = errno;
 		close(fd);
+		errno = saved_errno;
 		return -2;
 	}
 
-	nftset_fd = fd;
-
+	slot->fd = fd;
 	return 0;
 }
 
 static int _nftset_socket_request(void *msg, int msg_len, void *ret_msg, int ret_msg_len)
 {
-	int ret = -1;
-	struct pollfd pfds;
-	int do_recv = 0;
+	int ret;
+	int status = -1;
+	int saved_errno = 0;
 	int len = 0;
-	const int max_retries = 3;
+	int have_ack = 0;
 	int retry_count = 0;
+	int stale_msg_count = 0;
+	int wait_for_data = 1;
+	const int max_retries = 3;
+	struct pollfd pfds;
+	struct timespec deadline;
+	struct nftset_socket_slot *slot = NULL;
+	uint8_t recv_buff[PAYLOAD_MAX];
+	uint8_t matching_buff[PAYLOAD_MAX];
+	uint32_t seq = 0;
 
-	if (_nftset_socket_init() != 0) {
-		if (dns_conf.nftset_debug_enable) {
-			tlog(TLOG_DEBUG, "nftset socket init failed, errno=%d", errno);
-		}
+	if (msg == NULL || msg_len < (int)sizeof(struct nlmsghdr) ||
+		(ret_msg != NULL && ret_msg_len <= 0)) {
+		errno = EINVAL;
 		return -1;
 	}
 
-	/* clear pending error message*/
+	slot = _nftset_socket_acquire();
+	if (_nftset_socket_init(slot) != 0) {
+		if (dns_conf.nftset_debug_enable) {
+			tlog(TLOG_DEBUG, "nftset socket init failed, errno=%d", errno);
+		}
+		goto out;
+	}
+
+	/* All messages in a batch use one unique sequence number. */
+	seq = _nftset_assign_sequence(msg, msg_len);
+
+	/* Clear replies left by a previous completed or timed-out request on this slot. */
 	for (;;) {
-		uint8_t buff[1024];
-		ret = recv(nftset_fd, buff, sizeof(buff), MSG_DONTWAIT);
+		ret = recv(slot->fd, recv_buff, sizeof(recv_buff), MSG_DONTWAIT);
 		if (ret < 0) {
-			if (errno != EAGAIN && errno != EWOULDBLOCK) {
-				if (dns_conf.nftset_debug_enable) {
-					tlog(TLOG_DEBUG, "nftset clear pending msg error, errno=%d", errno);
-				}
+			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && dns_conf.nftset_debug_enable) {
+				tlog(TLOG_DEBUG, "nftset clear pending msg error, errno=%d", errno);
 			}
 			break;
 		}
 	}
 
-	/* send message with retry */
+	/* Send message with retry. */
 	while (retry_count < max_retries) {
-		len = send(nftset_fd, msg, msg_len, 0);
+		len = send(slot->fd, msg, msg_len, 0);
 		if (len == msg_len) {
 			break;
 		}
 
 		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
 			retry_count++;
-			struct timespec waiter;
-			waiter.tv_sec = 0;
-			waiter.tv_nsec = 10000 * retry_count;
+			struct timespec waiter = {.tv_sec = 0, .tv_nsec = 10000 * retry_count};
 			nanosleep(&waiter, NULL);
 			continue;
 		}
@@ -250,96 +324,176 @@ static int _nftset_socket_request(void *msg, int msg_len, void *ret_msg, int ret
 		if (dns_conf.nftset_debug_enable) {
 			tlog(TLOG_DEBUG, "nftset send msg failed, errno=%d, retries=%d", errno, retry_count);
 		}
-		return -1;
+		goto out;
 	}
 
 	if (retry_count >= max_retries) {
 		if (dns_conf.nftset_debug_enable) {
 			tlog(TLOG_DEBUG, "nftset send msg failed after max retries");
 		}
-		return -1;
+		goto out;
 	}
 
 	if (ret_msg == NULL || ret_msg_len <= 0) {
-		return 0;
+		goto success;
 	}
 
-	pfds.fd = nftset_fd;
+	pfds.fd = slot->fd;
 	pfds.events = POLLIN;
 	pfds.revents = 0;
-	ret = poll(&pfds, 1, 100);
-	if (ret <= 0) {
-		if (dns_conf.nftset_debug_enable) {
-			tlog(TLOG_DEBUG, "nftset poll timeout or error, ret=%d, errno=%d", ret, errno);
-		}
-		return -1;
-	}
-
-	if ((pfds.revents & POLLIN) == 0) {
-		if (dns_conf.nftset_debug_enable) {
-			tlog(TLOG_DEBUG, "nftset poll no data, revents=0x%x", pfds.revents);
-		}
-		return -1;
-	}
-
 	memset(ret_msg, 0, ret_msg_len);
 	len = 0;
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+		goto out;
+	}
+	deadline.tv_nsec += 100000000;
+	if (deadline.tv_nsec >= 1000000000) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= 1000000000;
+	}
+
 	for (;;) {
-		ret = recv(nftset_fd, ret_msg + len, ret_msg_len - len, 0);
+		if (wait_for_data) {
+			struct timespec now;
+			if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+				goto out;
+			}
+			long long remaining_ns = ((long long)deadline.tv_sec - now.tv_sec) * 1000000000LL +
+								 deadline.tv_nsec - now.tv_nsec;
+			if (remaining_ns <= 0) {
+				errno = ETIMEDOUT;
+				goto out;
+			}
+
+			int timeout_ms = (int)((remaining_ns + 999999LL) / 1000000LL);
+			pfds.revents = 0;
+			ret = poll(&pfds, 1, timeout_ms);
+			if (ret < 0 && errno == EINTR) {
+				continue;
+			}
+			if (ret <= 0) {
+				int error = ret == 0 ? ETIMEDOUT : errno;
+				if (dns_conf.nftset_debug_enable) {
+					tlog(TLOG_DEBUG, "nftset poll timeout or error, ret=%d, errno=%d", ret, error);
+				}
+				errno = error;
+				goto out;
+			}
+
+			if ((pfds.revents & POLLIN) == 0) {
+				if (dns_conf.nftset_debug_enable) {
+					tlog(TLOG_DEBUG, "nftset poll no data, revents=0x%x", pfds.revents);
+				}
+				errno = EIO;
+				goto out;
+			}
+		}
+
+		wait_for_data = 0;
+		ret = recv(slot->fd, recv_buff, sizeof(recv_buff), MSG_DONTWAIT);
 		if (ret < 0) {
-			if (errno == EAGAIN && do_recv == 1) {
-				break;
+			if (errno == EINTR) {
+				wait_for_data = 1;
+				continue;
 			}
-
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				if (have_ack) {
+					break;
+				}
+				wait_for_data = 1;
+				continue;
+			}
+			int error = errno;
 			if (dns_conf.nftset_debug_enable) {
-				tlog(TLOG_DEBUG, "nftset recv msg failed, errno=%d", errno);
+				tlog(TLOG_DEBUG, "nftset recv msg failed, errno=%d", error);
 			}
-			return -1;
+			errno = error;
+			goto out;
 		}
 
-		do_recv = 1;
-		len += ret;
-
-		if (len >= ret_msg_len) {
-			break;
+		int remaining = ret;
+		int matched_len = 0;
+		struct nlmsghdr *response = (struct nlmsghdr *)recv_buff;
+		while (NLMSG_OK(response, remaining)) {
+			int copy_len = NLMSG_ALIGN(response->nlmsg_len);
+			if (copy_len > remaining) {
+				copy_len = response->nlmsg_len;
+			}
+			if (response->nlmsg_seq == seq) {
+				if (matched_len + copy_len > (int)sizeof(recv_buff)) {
+					errno = ENOSPC;
+					goto out;
+				}
+				memcpy(matching_buff + matched_len, response, copy_len);
+				matched_len += copy_len;
+			}
+			response = NLMSG_NEXT(response, remaining);
 		}
 
-		struct nlmsghdr *nlh = (struct nlmsghdr *)ret_msg;
+		if (matched_len > 0) {
+			memcpy(recv_buff, matching_buff, matched_len);
+		}
+		if (matched_len == 0) {
+			if (++stale_msg_count > 32) {
+				errno = ETIMEDOUT;
+				goto out;
+			}
+			wait_for_data = 1;
+			continue;
+		}
+
+		if (matched_len > ret_msg_len - len) {
+			errno = ENOSPC;
+			goto out;
+		}
+		struct nlmsghdr *nlh = (struct nlmsghdr *)((uint8_t *)ret_msg + len);
+		memcpy(nlh, recv_buff, matched_len);
+		len += matched_len;
 		if (nlh->nlmsg_type == NLMSG_ERROR) {
+			if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+				errno = EBADMSG;
+				goto out;
+			}
 			struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(nlh);
 			if (err->error != 0) {
 				errno = -err->error;
 				if (dns_conf.nftset_debug_enable) {
 					tlog(TLOG_DEBUG, "nftset recv error msg, error=%d", err->error);
 				}
-				return -1;
+				goto out;
 			}
+			have_ack = 1;
 			continue;
 		}
 
-		/* Correctly handle the NFT_MSG_GETSETELEM response */
+		/* Correctly handle the NFT_MSG_GETSETELEM response. */
 		if (nlh->nlmsg_type == (NFNL_SUBSYS_NFTABLES << 8 | NFT_MSG_NEWSETELEM)) {
 			break;
 		}
 
 		if (nlh->nlmsg_type == (NFNL_SUBSYS_NFTABLES << 8 | NFT_MSG_GETSETELEM)) {
+			wait_for_data = 1;
 			continue;
 		}
 
-		if (nlh->nlmsg_type & (NFNL_SUBSYS_NFTABLES << 8)) {
-			if (nlh->nlmsg_type & NLMSG_DONE) {
-				break;
-			}
+		if (nlh->nlmsg_type == (NFNL_SUBSYS_NFTABLES << 8 | NFT_MSG_NEWSET)) {
+			break;
 		}
 
 		errno = ENOTSUP;
 		if (dns_conf.nftset_debug_enable) {
 			tlog(TLOG_DEBUG, "nftset unsupported msg type, type=0x%x", nlh->nlmsg_type);
 		}
-		return -1;
+		goto out;
 	}
 
-	return 0;
+success:
+	status = 0;
+out:
+	saved_errno = errno;
+	pthread_mutex_unlock(&slot->lock);
+	errno = saved_errno;
+	return status;
 }
 
 static int _nftset_socket_send(void *msg, int msg_len)
@@ -524,25 +678,18 @@ static int _nftset_process_setflags(uint32_t flags, const unsigned char addr[], 
 		*timeout = 0;
 	}
 
-	if ((flags & NFT_SET_INTERVAL) && addr_end != NULL) {
-		if (addr_len == 4) {
-			addr_end[0] = addr[0];
-			addr_end[1] = addr[1];
-			addr_end[2] = addr[2];
-			addr_end[3] = addr[3] + 1;
-			if (addr_end[3] == 0) {
-				return -1;
-			}
-
-			*interval_addr_len = 4;
-		} else if (addr_len == 16) {
-			memcpy(addr_end, addr, 16);
-			addr_end[15] = addr[15] + 1;
-			if (addr_end[15] == 0) {
-				return -1;
-			}
-			*interval_addr_len = 16;
+	if ((flags & NFT_SET_INTERVAL) && addr_end != NULL && (addr_len == 4 || addr_len == 16)) {
+		/* interval end is addr + 1, carried across bytes (x.x.x.255 -> x.x.(x+1).0) */
+		int i = addr_len - 1;
+		memcpy(addr_end, addr, addr_len);
+		while (i >= 0 && ++addr_end[i] == 0) {
+			i--;
 		}
+		if (i < 0) {
+			/* the last address of the family has no end */
+			return -1;
+		}
+		*interval_addr_len = addr_len;
 	} else {
 		*interval_addr = NULL;
 		*interval_addr_len = 0;
@@ -552,9 +699,54 @@ static int _nftset_process_setflags(uint32_t flags, const unsigned char addr[], 
 }
 
 /* Check whether the IP address already exists in the nftables collection */
-static int _nftset_test_ip_exists(int nffamily, const char *tablename, const char *setname, const unsigned char addr[],
-								  int addr_len)
+/* The remaining lifetime of the element in a NFT_MSG_NEWSETELEM reply: its expiration in milliseconds,
+ * NFTSET_EXPIRATION_NONE for an element without a timeout, NFTSET_EXPIRATION_UNKNOWN if the reply cannot be
+ * read. */
+static long long _nftset_reply_expiration(struct nlmsghdr *nlh)
 {
+	int len = (int)nlh->nlmsg_len - (int)NLMSG_LENGTH(sizeof(struct nfgenmsg));
+	struct rtattr *attr = (struct rtattr *)((uint8_t *)NLMSG_DATA(nlh) + NLMSG_ALIGN(sizeof(struct nfgenmsg)));
+
+	for (; RTA_OK(attr, len); attr = RTA_NEXT(attr, len)) {
+		if ((attr->rta_type & NLA_TYPE_MASK) != NFTA_SET_ELEM_LIST_ELEMENTS) {
+			continue;
+		}
+
+		int list_len = RTA_PAYLOAD(attr);
+		struct rtattr *elem = (struct rtattr *)RTA_DATA(attr);
+		for (; RTA_OK(elem, list_len); elem = RTA_NEXT(elem, list_len)) {
+			if ((elem->rta_type & NLA_TYPE_MASK) != NFTA_LIST_ELEM) {
+				continue;
+			}
+
+			int elem_len = RTA_PAYLOAD(elem);
+			int has_timeout = 0;
+			struct rtattr *a = (struct rtattr *)RTA_DATA(elem);
+			for (; RTA_OK(a, elem_len); a = RTA_NEXT(a, elem_len)) {
+				int type = a->rta_type & NLA_TYPE_MASK;
+				if (type == NFTA_SET_ELEM_EXPIRATION && RTA_PAYLOAD(a) >= sizeof(uint64_t)) {
+					uint64_t value = 0;
+					memcpy(&value, RTA_DATA(a), sizeof(value));
+					return (long long)be64toh(value);
+				}
+
+				if (type == NFTA_SET_ELEM_TIMEOUT) {
+					has_timeout = 1;
+				}
+			}
+
+			return has_timeout ? NFTSET_EXPIRATION_UNKNOWN : NFTSET_EXPIRATION_NONE;
+		}
+	}
+
+	return NFTSET_EXPIRATION_UNKNOWN;
+}
+
+static int _nftset_test_ip_exists(int nffamily, const char *tablename, const char *setname, const unsigned char addr[],
+								  int addr_len, long long *expiration)
+{
+	*expiration = NFTSET_EXPIRATION_UNKNOWN;
+
 	uint8_t buf[PAYLOAD_MAX];
 	uint8_t result[PAYLOAD_MAX];
 	void *next = buf;
@@ -604,21 +796,13 @@ static int _nftset_test_ip_exists(int nffamily, const char *tablename, const cha
 	int ret = _nftset_socket_request(buf, buffer_len, result, sizeof(result));
 
 	if (ret < 0) {
-		/* errorno=-2 */
-		if (errno == ENOENT) {
+		int error = errno;
+		if (error == ENOENT) {
 			if (dns_conf.nftset_debug_enable) {
 				tlog(TLOG_DEBUG, "nftset test ip: table/set not found, assuming ip not exists");
 			}
 			return 0;
 		}
-		/* errorno=11 */
-		else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-			if (dns_conf.nftset_debug_enable) {
-				tlog(TLOG_DEBUG, "nftset test ip: EAGAIN error, assuming ip exists");
-			}
-			return 1;
-		}
-
 		if (dns_conf.nftset_debug_enable) {
 			char ip_str[INET6_ADDRSTRLEN];
 			if (addr_len == 4) {
@@ -629,20 +813,22 @@ static int _nftset_test_ip_exists(int nffamily, const char *tablename, const cha
 				snprintf(ip_str, sizeof(ip_str), "unknown");
 			}
 			tlog(TLOG_DEBUG,
-				 "nftset test ip communication failed, assuming ip not exists: family=%d, table=%s, set=%s, ip=%s, "
+				 "nftset test ip communication failed, existence unknown: family=%d, table=%s, set=%s, ip=%s, "
 				 "errorno:%d",
-				 nffamily, tablename, setname, ip_str, errno);
+				 nffamily, tablename, setname, ip_str, error);
 		}
-		return 0;
+		errno = error;
+		return NFTSET_IP_UNKNOWN;
 	}
 
-	int ip_exists = 0;
+	int ip_exists = NFTSET_IP_UNKNOWN;
 
 	struct nlmsghdr *nlh = (struct nlmsghdr *)result;
 
 	/* If a successful response is received, it indicates that the IP already exists */
 	if (nlh->nlmsg_type == (NFNL_SUBSYS_NFTABLES << 8 | NFT_MSG_NEWSETELEM)) {
-		ip_exists = 1;
+		ip_exists = NFTSET_IP_EXIST;
+		*expiration = _nftset_reply_expiration(nlh);
 	}
 
 	/* Received an error message */
@@ -650,7 +836,7 @@ static int _nftset_test_ip_exists(int nffamily, const char *tablename, const cha
 		struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(nlh);
 
 		if (err->error == -ENOENT) {
-			ip_exists = 0;
+			ip_exists = NFTSET_IP_NOT_EXIST;
 		} else if (dns_conf.nftset_debug_enable) {
 			tlog(TLOG_DEBUG, "nftset test ip error: family=%d, table=%s, set=%s, error=%d", nffamily, tablename,
 				 setname, -err->error);
@@ -670,6 +856,9 @@ static int _nftset_test_ip_exists(int nffamily, const char *tablename, const cha
 			 setname, ip_str, ip_exists);
 	}
 
+	if (ip_exists == NFTSET_IP_UNKNOWN) {
+		errno = EBADMSG;
+	}
 	return ip_exists;
 }
 
@@ -704,6 +893,8 @@ int nftset_del(const char *familyname, const char *tablename, const char *setnam
 		if (ret != 0) {
 			return -1;
 		}
+	} else if (errno == ETIMEDOUT) {
+		return -1;
 	} else {
 		addr_end = NULL;
 		addr_end_len = 0;
@@ -718,28 +909,9 @@ int nftset_del(const char *familyname, const char *tablename, const char *setnam
 	return ret;
 }
 
-int nftset_add(const char *familyname, const char *tablename, const char *setname, const unsigned char addr[],
-			   int addr_len, unsigned long timeout)
+static int _nftset_add(int nffamily, const char *familyname, const char *tablename, const char *setname,
+					   const unsigned char addr[], int addr_len, unsigned long timeout)
 {
-	int nffamily = _nftset_get_nffamily_from_str(familyname);
-	int ip_exists = _nftset_test_ip_exists(nffamily, tablename, setname, addr, addr_len);
-
-	if (ip_exists) {
-		if (dns_conf.nftset_debug_enable) {
-			char ip_str[INET6_ADDRSTRLEN];
-			if (addr_len == 4) {
-				inet_ntop(AF_INET, addr, ip_str, sizeof(ip_str));
-			} else if (addr_len == 16) {
-				inet_ntop(AF_INET6, addr, ip_str, sizeof(ip_str));
-			} else {
-				snprintf(ip_str, sizeof(ip_str), "unknown");
-			}
-			tlog(TLOG_DEBUG, "nftset skip adding existing ip: family=%d, table=%s, set=%s, ip=%s", nffamily, tablename,
-				 setname, ip_str);
-		}
-		return 0;
-	}
-
 	uint8_t buf[PAYLOAD_MAX];
 	uint8_t addr_end_buff[16] = {0};
 	uint8_t *addr_end = addr_end_buff;
@@ -768,16 +940,80 @@ int nftset_add(const char *familyname, const char *tablename, const char *setnam
 			}
 			return -1;
 		}
+	} else if (errno == ETIMEDOUT) {
+		return -1;
 	} else {
 		addr_end = NULL;
 		addr_end_len = 0;
 	}
 
-	if (timeout > 0) {
+	long long expiration = NFTSET_EXPIRATION_UNKNOWN;
+	int ip_exists = _nftset_test_ip_exists(nffamily, tablename, setname, addr, addr_len, &expiration);
+
+	/*
+	 * A refresh only ever extends an element. Answers of other record types (an A answer and an HTTPS
+	 * answer's ipv4hint), or of other names resolving to the same address, can compute shorter timeouts,
+	 * and replacing the element with one would drop the address while the longer-lived answer is still
+	 * served from the cache. An element without a timeout is left without one.
+	 */
+	if (ip_exists == NFTSET_IP_UNKNOWN) {
+		return -1;
+	}
+
+	if (ip_exists == NFTSET_IP_EXIST && timeout > 0 &&
+		(expiration == NFTSET_EXPIRATION_NONE ||
+		 (expiration >= 0 && (unsigned long long)expiration >= (unsigned long long)timeout * 1000))) {
+		if (dns_conf.nftset_debug_enable) {
+			char ip_str[INET6_ADDRSTRLEN];
+			if (addr_len == 4) {
+				inet_ntop(AF_INET, addr, ip_str, sizeof(ip_str));
+			} else if (addr_len == 16) {
+				inet_ntop(AF_INET6, addr, ip_str, sizeof(ip_str));
+			} else {
+				snprintf(ip_str, sizeof(ip_str), "unknown");
+			}
+			tlog(TLOG_DEBUG,
+				 "nftset keep existing ip, it lives longer: family=%d, table=%s, set=%s, ip=%s, expiration=%lldms, "
+				 "timeout=%lus",
+				 nffamily, tablename, setname, ip_str, expiration, timeout);
+		}
+		return 0;
+	}
+
+	if (ip_exists == NFTSET_IP_EXIST && timeout == 0) {
+		if (dns_conf.nftset_debug_enable) {
+			char ip_str[INET6_ADDRSTRLEN];
+			if (addr_len == 4) {
+				inet_ntop(AF_INET, addr, ip_str, sizeof(ip_str));
+			} else if (addr_len == 16) {
+				inet_ntop(AF_INET6, addr, ip_str, sizeof(ip_str));
+			} else {
+				snprintf(ip_str, sizeof(ip_str), "unknown");
+			}
+			tlog(TLOG_DEBUG, "nftset skip adding existing ip: family=%d, table=%s, set=%s, ip=%s", nffamily, tablename,
+				 setname, ip_str);
+		}
+		return 0;
+	}
+
+	if (ip_exists == NFTSET_IP_NOT_EXIST && timeout > 0) {
+		/*
+		 * An element that timed out but is not garbage collected yet is not found, but can still block the
+		 * add on some kernels. Delete it in its own message: the element may not exist at all, which would
+		 * reject a combined batch.
+		 */
 		_nftset_del(nffamily, tablename, setname, addr, addr_len, addr_end, addr_end_len);
 	}
 
 	_nftset_start_batch(next, &next);
+	if (ip_exists == NFTSET_IP_EXIST) {
+		/*
+		 * Refresh the timeout: delete and add in one batch (one transaction), so the address never
+		 * leaves the set. If it is only covered by a wider range the delete fails and the batch is
+		 * rejected as a whole, leaving the range untouched.
+		 */
+		_nftset_del_element(nffamily, tablename, setname, addr, addr_len, addr_end, addr_end_len, next, &next);
+	}
 	_nftset_add_element(nffamily, tablename, setname, addr, addr_len, addr_end, addr_end_len, timeout, next, &next);
 	_nftset_end_batch(next, &next);
 	buffer_len = (uint8_t *)next - buf;
@@ -816,6 +1052,31 @@ int nftset_add(const char *familyname, const char *tablename, const char *setnam
 		}
 	}
 
+	return ret;
+}
+
+int nftset_add(const char *familyname, const char *tablename, const char *setname, const unsigned char addr[],
+			   int addr_len, unsigned long timeout)
+{
+	enum { LOCK_COUNT = 16 };
+	static pthread_mutex_t locks[LOCK_COUNT] = {
+		[0 ... LOCK_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
+	};
+
+	if (addr == NULL || (addr_len != 4 && addr_len != 16)) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	int family = _nftset_get_nffamily_from_str(familyname);
+	uint32_t hash = jhash(addr, addr_len, family);
+	hash = jhash_2words(hash_string(tablename), hash_string(setname), hash);
+	pthread_mutex_t *lock = &locks[hash % LOCK_COUNT];
+
+	/* Serialize the lookup and update for each key, even when they use different netlink sockets. */
+	pthread_mutex_lock(lock);
+	int ret = _nftset_add(family, familyname, tablename, setname, addr, addr_len, timeout);
+	pthread_mutex_unlock(lock);
 	return ret;
 }
 

@@ -25,7 +25,52 @@
 #include "soa.h"
 #include "speed_check.h"
 
+#include <arpa/inet.h>
 #include <math.h>
+
+static void _dns_server_record_ip_rule_cname_original(struct dns_request *request, char *cname, unsigned char *addr,
+													  int addr_len, int ttl, const char *target)
+{
+	char ip[INET6_ADDRSTRLEN] = {0};
+	int ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+	dns_type_t addr_type = addr_len == DNS_RR_A_LEN ? DNS_T_A : DNS_T_AAAA;
+
+	pthread_mutex_lock(&request->ip_map_lock);
+	if (request->ip_ttl == 0 || ip_ttl < request->ip_ttl) {
+		request->ip_ttl = ip_ttl;
+	}
+	request->rcode = DNS_RC_NOERROR;
+	request->has_ip = 1;
+	request->ip_addr_type = addr_type;
+	memcpy(request->ip_addr, addr, addr_len);
+
+	int i = 0;
+	for (; i < request->ip_rule_cname_original_count; i++) {
+		if (memcmp(request->ip_rule_cname_originals[i].ip, addr, addr_len) == 0) {
+			break;
+		}
+	}
+	if (i == request->ip_rule_cname_original_count && i < MAX_IP_NUM) {
+		if (i == 0) {
+			/* Keep the source query open until the target lookups have been started. */
+			atomic_set(&request->ip_rule_cname_wait, 1);
+		}
+		request->ip_rule_cname_original_count++;
+		request->ip_rule_cname_originals[i].target = target;
+		memcpy(request->ip_rule_cname_originals[i].ip, addr, addr_len);
+	}
+
+	int added = _dns_ip_address_check_add_locked(request, cname, addr, addr_type, 0, NULL);
+	pthread_mutex_unlock(&request->ip_map_lock);
+	if (added != 0) {
+		return;
+	}
+	inet_ntop(addr_len == DNS_RR_A_LEN ? AF_INET : AF_INET6, addr, ip, sizeof(ip));
+	_dns_server_request_get(request);
+	if (_dns_server_check_speed(request, ip) != 0) {
+		_dns_server_request_release(request);
+	}
+}
 
 static int _dns_server_process_answer_A_IP(struct dns_request *request, char *cname, unsigned char addr[4], int ttl,
 										   unsigned int result_flag)
@@ -35,14 +80,18 @@ static int _dns_server_process_answer_A_IP(struct dns_request *request, char *cn
 	unsigned char *paddrs[MAX_IP_NUM];
 	int paddr_num = 0;
 	struct dns_iplist_ip_addresses *alias = NULL;
+	const char *cname_target = NULL;
 
 	paddrs[paddr_num] = addr;
 	paddr_num = 1;
 
 	/* ip rule check */
-	ip_check_result = _dns_server_process_ip_rule(request, addr, 4, DNS_T_A, result_flag, &alias);
+	ip_check_result = _dns_server_process_ip_rule(request, addr, 4, DNS_T_A, result_flag, &alias, &cname_target);
 	if (ip_check_result == 0) {
 		/* match */
+		if (cname_target != NULL) {
+			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_A_LEN, ttl, cname_target);
+		}
 		return -1;
 	} else if (ip_check_result == -2 || ip_check_result == -3) {
 		/* skip, nxdomain */
@@ -60,15 +109,15 @@ static int _dns_server_process_answer_A_IP(struct dns_request *request, char *cn
 			request->has_ip = 1;
 			request->ip_addr_type = DNS_T_A;
 			memcpy(request->ip_addr, paddr, DNS_RR_A_LEN);
-			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			if (request->qtype != DNS_T_HTTPS) {
+				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			}
 			if (cname[0] != 0 && request->has_cname == 0 && request->conf->dns_force_no_cname == 0) {
 				request->has_cname = 1;
 				safe_strncpy(request->cname, cname, DNS_MAX_CNAME_LEN);
 			}
-		} else {
-			if (ttl < request->ip_ttl) {
-				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-			}
+		} else if (request->qtype != DNS_T_HTTPS && ttl < request->ip_ttl) {
+			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
 		}
 
 		/* Ad blocking result */
@@ -105,14 +154,18 @@ static int _dns_server_process_answer_AAAA_IP(struct dns_request *request, char 
 	int ip_check_result = 0;
 	unsigned char *paddrs[MAX_IP_NUM];
 	struct dns_iplist_ip_addresses *alias = NULL;
+	const char *cname_target = NULL;
 	int paddr_num = 0;
 
 	paddrs[paddr_num] = addr;
 	paddr_num = 1;
 
-	ip_check_result = _dns_server_process_ip_rule(request, addr, 16, DNS_T_AAAA, result_flag, &alias);
+	ip_check_result = _dns_server_process_ip_rule(request, addr, 16, DNS_T_AAAA, result_flag, &alias, &cname_target);
 	if (ip_check_result == 0) {
 		/* match */
+		if (cname_target != NULL) {
+			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_AAAA_LEN, ttl, cname_target);
+		}
 		return -1;
 	} else if (ip_check_result == -2 || ip_check_result == -3) {
 		/* skip, nxdomain */
@@ -130,15 +183,15 @@ static int _dns_server_process_answer_AAAA_IP(struct dns_request *request, char 
 			request->has_ip = 1;
 			request->ip_addr_type = DNS_T_AAAA;
 			memcpy(request->ip_addr, paddr, DNS_RR_AAAA_LEN);
-			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			if (request->qtype != DNS_T_HTTPS) {
+				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			}
 			if (cname[0] != 0 && request->has_cname == 0 && request->conf->dns_force_no_cname == 0) {
 				request->has_cname = 1;
 				safe_strncpy(request->cname, cname, DNS_MAX_CNAME_LEN);
 			}
-		} else {
-			if (ttl < request->ip_ttl) {
-				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-			}
+		} else if (request->qtype != DNS_T_HTTPS && ttl < request->ip_ttl) {
+			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
 		}
 
 		/* Ad blocking result */
@@ -261,6 +314,7 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	if (https_svcb == NULL) {
 		return -1;
 	}
+	int first_record = list_empty(&request->https_svcb_list);
 	INIT_LIST_HEAD(&https_svcb->list);
 	list_add_tail(&https_svcb->list, &request->https_svcb_list);
 
@@ -269,7 +323,13 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	https_svcb->priority = priority;
 	safe_strncpy(https_svcb->target, target, sizeof(https_svcb->target));
 	safe_strncpy(https_svcb->domain, name, sizeof(https_svcb->domain));
-	request->ip_ttl = ttl;
+	/* as for A/AAAA answers: the TTL after rr-ttl-min/rr-ttl-max, the lowest one of all records. Setting the
+	 * raw TTL here overwrote what earlier records and their hints had set, so the cache, the reply and the
+	 * ipset/nftset timeout of the hint addresses got the raw TTL of whichever record came last. */
+	int ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+	if (first_record || ip_ttl < request->ip_ttl) {
+		request->ip_ttl = ip_ttl;
+	}
 
 	_dns_server_request_get(request);
 	for (; p; p = dns_svcparm_next(rrs, p)) {
@@ -277,13 +337,22 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 		case DNS_HTTPS_T_MANDATORY: {
 		} break;
 		case DNS_HTTPS_T_ALPN: {
-			memcpy(https_svcb->alpn, p->value, sizeof(https_svcb->alpn));
+			if (p->len == 0 || p->len > sizeof(https_svcb->alpn)) {
+				tlog(TLOG_WARN, "alpn len invalid: %u", p->len);
+				break;
+			}
+			memcpy(https_svcb->alpn, p->value, p->len);
 			https_svcb->alpn_len = p->len;
 		} break;
 		case DNS_HTTPS_T_NO_DEFAULT_ALPN: {
 		} break;
 		case DNS_HTTPS_T_PORT: {
-			int port = *(unsigned short *)(p->value);
+			unsigned short port = 0;
+			if (p->len != sizeof(port)) {
+				tlog(TLOG_WARN, "port len invalid: %u", p->len);
+				break;
+			}
+			memcpy(&port, p->value, sizeof(port));
 			https_svcb->port = ntohs(port);
 		} break;
 		case DNS_HTTPS_T_IPV4HINT: {
@@ -428,7 +497,13 @@ int _dns_server_process_answer(struct dns_request *request, const char *domain, 
 					continue;
 				}
 				safe_strncpy(cname, domain_cname, DNS_MAX_CNAME_LEN);
+				if (request->conf->dns_force_no_cname == 0) {
+					request->has_cname = 1;
+					safe_strncpy(request->cname, cname, sizeof(request->cname));
+				}
 				request->ttl_cname = _dns_server_get_conf_ttl(request, ttl);
+				request->rcode = packet->head.rcode;
+				is_rcode_set = 1;
 				tlog(TLOG_DEBUG, "name: %s ttl: %d cname: %s\n", domain_name, ttl, cname);
 			} break;
 			case DNS_T_HTTPS: {
@@ -484,9 +559,13 @@ int _dns_server_process_answer(struct dns_request *request, const char *domain, 
 		request->rcode = packet->head.rcode;
 	}
 
-	/* return NOERROR if all ips are skipped */
+	/* retry if all ips are skipped */
 	if (request->rcode == DNS_RC_SERVFAIL && has_result == 1 && is_skip == 1) {
+		tlog(TLOG_DEBUG, "all result is ignored, %s qtype: %d, rcode: %d, id: %d, retry.", domain, request->qtype,
+			 packet->head.rcode, packet->head.id);
 		request->rcode = DNS_RC_NOERROR;
+		request->passthrough = 1;
+		return DNS_CLIENT_ACTION_RETRY;
 	}
 
 	if (has_result == 0 && request->rcode == DNS_RC_NOERROR && packet->head.tc == 1 && request->has_ip == 0 &&
@@ -497,6 +576,10 @@ int _dns_server_process_answer(struct dns_request *request, const char *domain, 
 	}
 
 	if (is_rcode_set == 0 && has_result == 1 && is_skip == 0) {
+		if (cname[0] != '\0') {
+			return DNS_CLIENT_ACTION_OK;
+		}
+
 		/* need retry for some server. */
 		return DNS_CLIENT_ACTION_MAY_RETRY;
 	}

@@ -99,6 +99,7 @@ enum domain_rule {
 	DOMAIN_RULE_RESPONSE_MODE, /* Response mode */
 	DOMAIN_RULE_CNAME,         /* CNAME rule */
 	DOMAIN_RULE_TTL,           /* TTL control */
+	DOMAIN_RULE_TXT,           /* TXT record */
 
 	DOMAIN_RULE_MAX,
 };
@@ -106,6 +107,7 @@ enum domain_rule {
 enum ip_rule {
 	IP_RULE_FLAGS = 0,
 	IP_RULE_ALIAS = 1,
+	IP_RULE_CNAME = 2,
 	IP_RULE_MAX,
 };
 
@@ -120,6 +122,7 @@ typedef enum {
 	DNS_BIND_TYPE_TCP,
 	DNS_BIND_TYPE_TLS,
 	DNS_BIND_TYPE_HTTPS,
+	DNS_BIND_TYPE_HTTP,
 } DNS_BIND_TYPE;
 
 typedef enum {
@@ -221,7 +224,9 @@ struct dns_ipset_name {
 struct dns_ipset_rule {
 	struct dns_rule head;
 	const char *ipsetname;
+	struct dns_ipset_rule *next;
 };
+
 
 struct dns_ipset_names {
 	char inet_enable;
@@ -258,6 +263,7 @@ struct dns_nftset_rule {
 	const char *familyname;
 	const char *nfttablename;
 	const char *nftsetname;
+	struct dns_nftset_rule *next;
 };
 
 struct dns_nftset_names {
@@ -273,6 +279,7 @@ extern struct dns_nftset_names dns_conf_nftset;
 
 struct dns_domain_rule {
 	unsigned char capacity;   /* Current allocated capacity (max 255) */
+	atomic32_t refcnt;        /* ART leaves, groups and the immutable-rule pool; fits the padding */
 	struct dns_rule *rules[]; /* Flexible array member */
 };
 
@@ -341,10 +348,18 @@ struct dns_srv_record_rule {
 	struct list_head record_list;
 };
 
+struct dns_txt_record_rule {
+	struct dns_rule head;
+	struct list_head record_list;
+};
+
 struct dns_group_table {
 	DECLARE_HASHTABLE(group, 8);
 };
 extern struct dns_group_table dns_group_table;
+
+/* Keep hosts-file records separate from DHCP records during reloads. */
+#define DNS_HOSTS_FILE_DYNAMIC 2
 
 struct dns_ptr {
 	struct hlist_node node;
@@ -362,6 +377,7 @@ extern struct dns_ptr_table dns_ptr_table;
 typedef enum dns_hosts_type {
 	DNS_HOST_TYPE_HOST = 0,
 	DNS_HOST_TYPE_DNSMASQ = 1,
+	DNS_HOST_TYPE_ODHCPD = 2,
 } dns_hosts_type;
 
 struct dns_hosts {
@@ -405,7 +421,6 @@ struct dns_servers {
 	unsigned short port;
 	unsigned int result_flag;
 	unsigned int server_flag;
-	int ttl;
 	dns_server_type_t type;
 	long long set_mark;
 	unsigned int drop_packet_latency_ms;
@@ -485,6 +500,7 @@ struct dns_conf_group {
 	struct hlist_node node;
 	struct dns_conf_domain_rule domain_rule;
 	struct dns_conf_address_rule address_rule;
+	int has_ip_rule_cname;
 	uint8_t *soa_table;
 	/* === AUTO COPY FIELD BEGIN === */
 	char copy_data_section_begin[0];
@@ -630,6 +646,11 @@ struct ip_rule_alias {
 	struct dns_iplist_ip_addresses ip_alias;
 };
 
+struct ip_rule_cname {
+	struct dns_ip_rule head;
+	char cname[DNS_MAX_CNAME_LEN];
+};
+
 struct dns_ip_set_name {
 	struct list_head list;
 	enum dns_ip_set_type type;
@@ -664,6 +685,10 @@ struct dns_srv_record {
 	unsigned short port;
 };
 
+struct dns_txt_record {
+	struct list_head list;
+	char text[DNS_MAX_CNAME_LEN];
+};
 
 struct dns_conf_plugin {
 	struct hlist_node node;
@@ -689,8 +714,10 @@ struct dns_config {
 	char bind_ca_file[DNS_MAX_PATH];
 	char bind_ca_key_file[DNS_MAX_PATH];
 	char bind_root_ca_key_file[DNS_MAX_PATH];
+	char bind_cert_san[DNS_MAX_PATH];
 	char bind_ca_key_pass[DNS_MAX_PATH];
 	int bind_ca_validity_days;
+	int bind_cert_generate;
 	char need_cert;
 	int tcp_idle_time;
 	ssize_t cachesize;

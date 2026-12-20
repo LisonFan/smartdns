@@ -17,6 +17,7 @@
  */
 
 #include "request.h"
+#include "../dns_conf/host_file.h"
 #include "address.h"
 #include "connection.h"
 #include "context.h"
@@ -43,10 +44,14 @@ int _dns_server_has_bind_flag(struct dns_request *request, uint32_t flag)
 	return -1;
 }
 
-static int _dns_server_request_complete_with_all_IPs(struct dns_request *request, int with_all_ips)
+int _dns_server_request_complete_with_all_IPs(struct dns_request *request, int with_all_ips)
 {
 	int ttl = 0;
 	struct dns_server_post_context context;
+
+	if (atomic_read(&request->ip_rule_cname_wait) > 0) {
+		return 0;
+	}
 
 	if (request->rcode == DNS_RC_SERVFAIL) {
 		ttl = DNS_SERVER_FAIL_TTL;
@@ -168,6 +173,13 @@ static void _dns_server_delete_request(struct dns_request *request)
 		free(srv);
 	}
 
+	struct dns_request_txt *txt, *tmp_txt;
+	list_for_each_entry_safe(txt, tmp_txt, &request->txt_list, list)
+	{
+		list_del(&txt->list);
+		free(txt);
+	}
+
 	if (request->original_domain) {
 		free(request->original_domain);
 	}
@@ -229,10 +241,6 @@ void _dns_server_request_release_complete(struct dns_request *request, int do_co
 	list_del_init(&request->check_list);
 	pthread_mutex_unlock(&server.request_list_lock);
 
-	pthread_mutex_lock(&server.request_pending_lock);
-	list_del_init(&request->pending_list);
-	pthread_mutex_unlock(&server.request_pending_lock);
-
 	if (do_complete && atomic_read(&request->plugin_complete_called) == 0) {
 		/* Select max hit ip address, and return to client */
 		_dns_server_select_possible_ipaddress(request);
@@ -248,6 +256,8 @@ void _dns_server_request_release_complete(struct dns_request *request, int do_co
 	if (atomic_inc_return(&request->plugin_complete_called) == 1) {
 		smartdns_plugin_func_server_complete_request(request);
 	}
+
+	_dns_server_abort_pending(request);
 
 	if (atomic_dec_return(&request->refcnt) > 0) {
 		/* plugin may hold request. */
@@ -304,8 +314,22 @@ const struct sockaddr *dns_server_request_get_local_addr(struct dns_request *req
 
 const uint8_t *dns_server_request_get_remote_mac(struct dns_request *request)
 {
+	static const uint8_t zero_mac[6] = {0};
+
 	if (request->conn == NULL) {
 		return NULL;
+	}
+
+	if (memcmp(request->mac, zero_mac, 6) == 0 && request->addr_len > 0) {
+		/* the mac was unknown when the request arrived; replying to the client
+		 * forced the kernel to resolve it, so check the neighbor cache again */
+		uint8_t netaddr[DNS_RR_AAAA_LEN] = {0};
+		int netaddr_len = sizeof(netaddr);
+
+		if (get_raw_addr_by_sockaddr((struct sockaddr_storage *)&request->addr, request->addr_len, netaddr,
+									 &netaddr_len) == 0) {
+			_dns_server_neighbor_cache_get_mac(netaddr, netaddr_len, request->mac);
+		}
 	}
 
 	return request->mac;
@@ -398,12 +422,12 @@ int dns_server_request_is_blocked(struct dns_request *request)
 		return 0;
 	}
 
+	if (request->force_soa) {
+		return 1;
+	}
+
 	if (request->qtype == DNS_T_HTTPS || request->qtype == DNS_T_SVCB) {
-		uint32_t flags = _dns_server_get_rule_flags(request);
-		if (flags & DOMAIN_FLAG_ADDR_HTTPS_SOA) {
-			return 1;
-		}
-		return 0;
+		return request->blocked_by_address_rule;
 	}
 
 	return _dns_server_is_return_soa(request);
@@ -498,6 +522,7 @@ struct dns_request *_dns_server_new_request(void)
 	INIT_LIST_HEAD(&request->check_list);
 	INIT_LIST_HEAD(&request->https_svcb_list);
 	INIT_LIST_HEAD(&request->srv_list);
+	INIT_LIST_HEAD(&request->txt_list);
 	hash_init(request->ip_map);
 	_dns_server_request_get(request);
 	atomic_add(1, &server.request_num);
@@ -508,24 +533,38 @@ errout:
 	return NULL;
 }
 
+void _dns_server_request_wait_inc(struct dns_request *request)
+{
+	pthread_mutex_lock(&request->ip_map_lock);
+	request->request_wait++;
+	pthread_mutex_unlock(&request->ip_map_lock);
+}
+
+int _dns_server_request_wait_dec(struct dns_request *request, int *ip_num)
+{
+	pthread_mutex_lock(&request->ip_map_lock);
+	if (ip_num != NULL) {
+		*ip_num = atomic_read(&request->ip_map_num);
+	}
+	int request_wait = request->request_wait--;
+	pthread_mutex_unlock(&request->ip_map_lock);
+	return request_wait;
+}
+
 void _dns_server_query_end(struct dns_request *request)
 {
 	int ip_num = 0;
 	int request_wait = 0;
 	struct dns_conf_group *conf = request->conf;
 
-	/* if mdns request timeout */
-	if (request->is_mdns_lookup == 1 && request->rcode == DNS_RC_SERVFAIL) {
+	request_wait = _dns_server_request_wait_dec(request, &ip_num);
+
+	/* if mdns request timeout, a dualstack companion may end while the query itself is still waiting */
+	if (request_wait == 1 && request->is_mdns_lookup == 1 && request->rcode == DNS_RC_SERVFAIL) {
 		request->rcode = DNS_RC_NOERROR;
 		request->force_soa = 1;
 		request->ip_ttl = _dns_server_get_conf_ttl(request, DNS_SERVER_ADDR_TTL);
 	}
-
-	pthread_mutex_lock(&request->ip_map_lock);
-	ip_num = atomic_read(&request->ip_map_num);
-	request_wait = request->request_wait;
-	request->request_wait--;
-	pthread_mutex_unlock(&request->ip_map_lock);
 
 	/* Not need to wait check result if only has one ip address */
 	if (ip_num <= 1 && request_wait == 1) {
@@ -713,6 +752,40 @@ int _dns_server_process_srv(struct dns_request *request)
 	return 0;
 }
 
+static int _dns_server_process_txt(struct dns_request *request)
+{
+	struct dns_txt_record *txt_record;
+	struct dns_request_txt *txt;
+	struct dns_txt_record_rule *txt_rule =
+		(struct dns_txt_record_rule *)_dns_server_get_dns_rule(request, DOMAIN_RULE_TXT);
+	if (txt_rule == NULL) {
+		return -1;
+	}
+
+	request->rcode = DNS_RC_NOERROR;
+	request->ip_ttl = _dns_server_get_local_ttl(request);
+
+	list_for_each_entry(txt_record, &txt_rule->record_list, list)
+	{
+		txt = zalloc(1, sizeof(*txt));
+		if (txt == NULL) {
+			continue;
+		}
+		safe_strncpy(txt->text, txt_record->text, sizeof(txt->text));
+		list_add_tail(&txt->list, &request->txt_list);
+	}
+
+	struct dns_server_post_context context;
+	_dns_server_post_context_init(&context, request);
+	context.do_audit = 1;
+	context.do_reply = 1;
+	context.do_cache = 0;
+	context.do_force_soa = 0;
+	_dns_request_post(&context);
+
+	return 0;
+}
+
 int _dns_server_process_svcb(struct dns_request *request)
 {
 	if (strncasecmp("_dns.resolver.arpa", request->domain, DNS_MAX_CNAME_LEN) == 0) {
@@ -741,6 +814,8 @@ int _dns_server_pre_process_server_flags(struct dns_request *request)
 	}
 
 	if (request->qtype == DNS_T_HTTPS && _dns_server_has_bind_flag(request, BIND_FLAG_FORCE_HTTPS_SOA) == 0) {
+		stats_inc(&dns_stats.request.blocked_count);
+		request->force_soa = 1;
 		_dns_server_reply_SOA(DNS_RC_NOERROR, request);
 		return 0;
 	}
@@ -769,6 +844,7 @@ struct dns_request *_dns_server_new_child_request(struct dns_request *request, c
 	child_request->qtype = qtype;
 	child_request->qclass = request->qclass;
 	child_request->conf = request->conf;
+	child_request->no_ip_rule_cname = request->no_ip_rule_cname;
 
 	if (request->has_ecs) {
 		memcpy(&child_request->ecs, &request->ecs, sizeof(child_request->ecs));
@@ -791,9 +867,6 @@ int _dns_server_request_copy(struct dns_request *request, struct dns_request *fr
 {
 	unsigned long bucket = 0;
 	struct dns_ip_address *addr_map = NULL;
-	struct hlist_node *tmp = NULL;
-	uint32_t key = 0;
-	int addr_len = 0;
 
 	request->rcode = from->rcode;
 
@@ -815,41 +888,18 @@ int _dns_server_request_copy(struct dns_request *request, struct dns_request *fr
 		memcpy(&request->soa, &from->soa, sizeof(request->soa));
 	}
 
-	pthread_mutex_lock(&request->ip_map_lock);
-	hash_for_each_safe(request->ip_map, bucket, tmp, addr_map, node)
-	{
-		hash_del(&addr_map->node);
-		free(addr_map);
-	}
-	pthread_mutex_unlock(&request->ip_map_lock);
+	_dns_ip_address_clear(request);
 
 	pthread_mutex_lock(&from->ip_map_lock);
-	hash_for_each_safe(from->ip_map, bucket, tmp, addr_map, node)
+	hash_for_each(from->ip_map, bucket, addr_map, node)
 	{
-		struct dns_ip_address *new_addr_map = NULL;
-
-		if (addr_map->addr_type == DNS_T_A) {
-			addr_len = DNS_RR_A_LEN;
-		} else if (addr_map->addr_type == DNS_T_AAAA) {
-			addr_len = DNS_RR_AAAA_LEN;
-		} else {
+		if (addr_map->addr_type != DNS_T_A && addr_map->addr_type != DNS_T_AAAA) {
 			continue;
 		}
-
-		new_addr_map = malloc(sizeof(struct dns_ip_address));
-		if (new_addr_map == NULL) {
-			tlog(TLOG_ERROR, "malloc failed.\n");
+		if (_dns_ip_address_copy(request, addr_map) != 0) {
 			pthread_mutex_unlock(&from->ip_map_lock);
 			return -1;
 		}
-
-		memcpy(new_addr_map, addr_map, sizeof(struct dns_ip_address));
-		new_addr_map->ping_time = addr_map->ping_time;
-		key = jhash(new_addr_map->ip_addr, addr_len, 0);
-		key = jhash(&addr_map->addr_type, sizeof(addr_map->addr_type), key);
-		pthread_mutex_lock(&request->ip_map_lock);
-		hash_add(request->ip_map, &new_addr_map->node, key);
-		pthread_mutex_unlock(&request->ip_map_lock);
 	}
 	pthread_mutex_unlock(&from->ip_map_lock);
 
@@ -972,12 +1022,7 @@ void _dns_server_request_set_mac(struct dns_request *request, struct sockaddr_st
 		return;
 	}
 
-	struct neighbor_cache_item *item = _dns_server_neighbor_cache_get_item(netaddr, netaddr_len);
-	if (item) {
-		if (item->has_mac) {
-			memcpy(request->mac, item->mac, 6);
-		}
-	}
+	_dns_server_neighbor_cache_get_mac(netaddr, netaddr_len, request->mac);
 }
 
 int _dns_server_request_set_client_addr(struct dns_request *request, struct sockaddr_storage *from, socklen_t from_len)
@@ -1044,6 +1089,16 @@ int _dns_server_process_special_query(struct dns_request *request)
 			/* pass to upstream server */
 			request->passthrough = 1;
 		}
+		break;
+	case DNS_T_TXT:
+		ret = _dns_server_process_txt(request);
+		if (ret == 0) {
+			goto clean_exit;
+		} else {
+			/* pass to upstream server */
+			request->passthrough = 1;
+		}
+		break;
 	case DNS_T_HTTPS:
 		break;
 	case DNS_T_SVCB:
@@ -1094,56 +1149,45 @@ void _dns_server_check_set_passthrough(struct dns_request *request)
 		request->edns0_do == 0) {
 		request->passthrough = 2;
 	}
+
+	if ((request->qtype == DNS_T_A || request->qtype == DNS_T_AAAA) && request->conf->has_ip_rule_cname) {
+		request->passthrough = 0;
+	}
 }
 
 int _dns_server_process_host(struct dns_request *request)
 {
 	uint32_t key = 0;
 	struct dns_hosts *host = NULL;
-	struct dns_hosts *host_tmp = NULL;
 	int dns_type = request->qtype;
-
-	if (dns_hosts_record_num <= 0) {
-		return -1;
-	}
 
 	key = hash_string_case(request->domain);
 	key = jhash(&dns_type, sizeof(dns_type), key);
-	hash_for_each_possible(dns_hosts_table.hosts, host_tmp, node, key)
+	pthread_rwlock_rdlock(&dns_hosts_lock);
+	hash_for_each_possible(dns_hosts_table.hosts, host, node, key)
 	{
-		if (host_tmp->dns_type != dns_type) {
+		if (host->dns_type != dns_type || strncasecmp(host->domain, request->domain, DNS_MAX_CNAME_LEN) != 0) {
 			continue;
 		}
 
-		if (strncasecmp(host_tmp->domain, request->domain, DNS_MAX_CNAME_LEN) != 0) {
-			continue;
+		int is_soa = host->is_soa;
+		if (!is_soa) {
+			if (dns_type != DNS_T_A && dns_type != DNS_T_AAAA) {
+				break;
+			}
+			memcpy(request->ip_addr, host->ipv6_addr, dns_type == DNS_T_A ? DNS_RR_A_LEN : DNS_RR_AAAA_LEN);
 		}
-
-		host = host_tmp;
-		break;
+		pthread_rwlock_unlock(&dns_hosts_lock);
+		if (is_soa) {
+			request->has_soa = 1;
+			return _dns_server_reply_SOA(DNS_RC_NOERROR, request);
+		}
+		goto reply;
 	}
+	pthread_rwlock_unlock(&dns_hosts_lock);
+	return -1;
 
-	if (host == NULL) {
-		return -1;
-	}
-
-	if (host->is_soa) {
-		request->has_soa = 1;
-		return _dns_server_reply_SOA(DNS_RC_NOERROR, request);
-	}
-
-	switch (request->qtype) {
-	case DNS_T_A:
-		memcpy(request->ip_addr, host->ipv4_addr, DNS_RR_A_LEN);
-		break;
-	case DNS_T_AAAA:
-		memcpy(request->ip_addr, host->ipv6_addr, DNS_RR_AAAA_LEN);
-		break;
-	default:
-		goto errout;
-		break;
-	}
-
+reply:
 	request->rcode = DNS_RC_NOERROR;
 	request->ip_ttl = dns_conf.local_ttl;
 	request->has_ip = 1;
@@ -1155,8 +1199,6 @@ int _dns_server_process_host(struct dns_request *request)
 	_dns_request_post(&context);
 
 	return 0;
-errout:
-	return -1;
 }
 
 int _dns_server_setup_query_option(struct dns_request *request, struct dns_query_options *options)
@@ -1329,13 +1371,36 @@ int _dns_server_parser_request(struct dns_request *request, struct dns_packet *p
 		switch (rrs->type) {
 		case DNS_OPT_T_TCP_KEEPALIVE: {
 			unsigned short idle_timeout = 0;
-			ret = dns_get_OPT_TCP_KEEPALIVE(rrs, &idle_timeout);
-			if (idle_timeout == 0 || ret != 0) {
+			int timeout_sec = 0;
+			if (request->conn == NULL ||
+				(request->conn->type != DNS_CONN_TYPE_TCP_CLIENT &&
+				 request->conn->type != DNS_CONN_TYPE_TLS_CLIENT)) {
 				continue;
 			}
 
-			tlog(TLOG_DEBUG, "set tcp connection timeout to %u", idle_timeout);
-			_dns_server_update_request_connection_timeout(request->conn, idle_timeout / 10);
+			ret = dns_get_OPT_TCP_KEEPALIVE(rrs, &idle_timeout);
+			if (ret != 0) {
+				continue;
+			}
+
+			if (idle_timeout == 0) {
+				timeout_sec = dns_conf.tcp_idle_time > 0 ? dns_conf.tcp_idle_time : 300;
+			} else {
+				timeout_sec = idle_timeout / 10;
+				if (timeout_sec <= 0) {
+					timeout_sec = 1;
+				}
+				if (dns_conf.tcp_idle_time > 0 && timeout_sec > dns_conf.tcp_idle_time) {
+					timeout_sec = dns_conf.tcp_idle_time;
+				} else if (dns_conf.tcp_idle_time <= 0 && timeout_sec > 300) {
+					timeout_sec = 300;
+				}
+			}
+
+			tlog(TLOG_DEBUG, "set tcp connection timeout to %d", timeout_sec);
+			_dns_server_update_request_connection_timeout(request->conn, timeout_sec);
+			request->has_tcp_keepalive = 1;
+			request->tcp_keepalive_timeout = (unsigned short)(timeout_sec * 10 > 65535 ? 65535 : timeout_sec * 10);
 		} break;
 		case DNS_OPT_T_ECS:
 			ret = dns_get_OPT_ECS(rrs, &request->ecs);
